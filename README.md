@@ -1720,10 +1720,27 @@ Does not own player inventory - Player Service owns it; any items or rewards a p
 
 ### Endpoints
 
+Every endpoint is reached through the Gateway. A call to another service that cannot be completed answers `503 service_unavailable`, `504 upstream_timeout` or `502 upstream_error`.
+
+#### Create Base
+
+`POST /api/bases`
+Description: Creates a base for a player, seeded with one starter room (barricade level 0) and one starter facility (`crafting_station`, level 1). `world_room_id` is World Service's id of the room the base starts in; it is checked against World when the room is reinforced, not here.
+
+Payload:
+
+```json
+{ "player_id": "player-uuid-123", "world_room_id": "room_library" }
+```
+
+Success Response (201 Created): same shape as [Get Base State](#get-base-state), with a `Location` header.
+
+Error Responses: `400 Bad Request` — `world_room_id` is missing.
+
 #### Get Base State
 
 `GET /api/bases/{base_id}`
-Description: Returns the full current state of a player's base.
+Description: Returns the full current state of a player's base. Answered from the [response cache](#response-cache); every change to the base clears its entry.
 
 Success Response (200 OK):
 
@@ -1736,7 +1753,7 @@ Success Response (200 OK):
 	"rooms": [
 		{
 			"room_id": "room-uuid-201",
-			"world_room_id": "room-uuid-201",
+			"world_room_id": "room_library",
 			"upgrade_level": 2,
 			"barricade_level": 1
 		}
@@ -1747,10 +1764,32 @@ Success Response (200 OK):
 
 Error Responses: `404 Not Found` — no base exists with this id.
 
+#### Update Base
+
+`PUT /api/bases/{base_id}`
+Description: Updates the base's own fields. Rooms and facilities change only through their endpoints below.
+
+Payload:
+
+```json
+{ "storage_capacity": 150 }
+```
+
+Success Response (200 OK): same shape as [Get Base State](#get-base-state).
+
+Error Responses: `404 Not Found` — unknown base.
+
+#### Delete Base
+
+`DELETE /api/bases/{base_id}`
+Description: Deletes the base with its rooms, facilities and Kiki reward history.
+
+Success Response: `204 No Content`. Error Responses: `404 Not Found` — unknown base.
+
 #### Reinforce a Room's Barricade
 
 `POST /api/bases/{base_id}/rooms/{room_id}/reinforce`
-Description: Upgrades a room's barricade level. Validates and deducts resources via the Resource Service before applying the change. Idempotent by `request_id`.
+Description: Raises a room's barricade (max level **5**). Base asks World Service whether the room is unlocked, then takes the resources in the Resource Service and saves the new level as one [two-phase commit](#two-phase-commit-reinforce): either both change or neither does. Idempotent by `request_id`.
 
 Payload:
 
@@ -1771,16 +1810,18 @@ Success Response (200 OK):
 }
 ```
 
-Error Responses: `409 Conflict` — insufficient resources, or room not eligible (queried from World Service).
+A repeat of the same `request_id` answers `200` with the current level and `"resources_spent": {}`, and charges nothing.
+
+Error Responses: `404 Not Found` — unknown base or room. `409 Conflict` — `insufficient_resources` (also for a target not above the current level or above 5), `room_not_eligible` (World reports the room as locked), or `transaction_conflict` (another request changed the room meanwhile; read the base and repeat).
 
 ```json
-{ "error": "insufficient_resources", "required": { "wood": 20, "metal_scraps": 10 } }
+{ "error": "insufficient_resources", "message": "insufficient resources for this action", "required": { "wood": 20, "metal_scraps": 10 } }
 ```
 
 #### Upgrade a Facility
 
 `POST /api/bases/{base_id}/facilities/{facility_id}/upgrade`
-Description: Upgrades a facility one level. Validates and deducts resources via the Resource Service.
+Description: Raises a facility one level (max level **10**), paid for in the Resource Service. Through the Gateway this request is a [saga](#facility-upgrade-saga) run by the Message Broker: Base raises the level, Resource charges the player, and when the charge is refused the level is lowered again.
 
 Success Response (200 OK):
 
@@ -1793,12 +1834,49 @@ Success Response (200 OK):
 }
 ```
 
-Error Responses: `404 Not Found` — facility does not exist on this base. `409 Conflict` — insufficient resources.
+Success Response (202 Accepted) — the saga could not finish within `SAGA_WAIT_SECONDS` (a step is being retried); it goes on in the background:
+
+```json
+{
+	"saga_id": "0f8e5c1a-3c3a-4a55-9f62-0b7f5f8a2d10",
+	"state": "running",
+	"status_url": "/api/bases/base-uuid-001/facilities/facility-uuid-301/upgrades/0f8e5c1a-3c3a-4a55-9f62-0b7f5f8a2d10"
+}
+```
+
+Error Responses: `404 Not Found` — unknown base or facility. `409 Conflict` — `insufficient_resources`: the player cannot pay (the level was raised and lowered again by the compensation), or the facility is at level 10.
+
+#### Get a Facility Upgrade
+
+`GET /api/bases/{base_id}/facilities/{facility_id}/upgrades/{saga_id}`
+Description: Where an upgrade saga stands: the `status_url` of a `202 Accepted`. Answered by the Message Broker, which coordinates the saga; Base is not called.
+
+Success Response (200 OK):
+
+```json
+{
+	"saga_id": "0f8e5c1a-3c3a-4a55-9f62-0b7f5f8a2d10",
+	"type": "facility-upgrade",
+	"state": "compensated",
+	"step": "revert",
+	"attempts": 2,
+	"created_at": 1796297547.897161,
+	"updated_at": 1796297555.3561645,
+	"result": {
+		"status": 409,
+		"body": { "error": "insufficient_resources", "message": "insufficient resources for this action", "required": { "metal_scraps": 15, "paper": 5 } }
+	}
+}
+```
+
+`state` is `running`, `compensating`, `completed`, `compensated` or `failed` (the first step was refused, nothing changed). `result` is present once the saga has finished: the status and body the upgrade request answers. Times are Unix seconds.
+
+Error Responses: `404 Not Found` — `saga_not_found`: no such saga for this base and facility.
 
 #### Trigger Kiki Interaction
 
 `POST /api/bases/{base_id}/kiki/interact`
-Description: Triggers a random reward interaction with Kiki, granted to the base's owner: Base publishes it as a `kiki_reward_granted` event for the Player Service to apply; Player is not subscribed yet (see [Events](#events)).
+Description: Triggers a random reward interaction with Kiki, granted to the base's owner: Base publishes it as a `kiki_reward_granted` event for the Player Service to apply; Player is not subscribed yet (see [Events](#events)). Cooldown: **60 seconds** per base, shared by every replica.
 
 Success Response (200 OK):
 
@@ -1810,18 +1888,84 @@ Success Response (200 OK):
 }
 ```
 
-Error Responses: `429 Too Many Requests` — cooldown not elapsed.
+Error Responses: `429 Too Many Requests` — `cooldown_active`, with a `Retry-After` header in seconds.
 
 #### Service Status
 
 `GET /api/status`
-Description: Health check.
+Description: Health check, read by Discovery. Not reachable through the Gateway, which answers `/api/status` itself.
 
 Success Response (200 OK):
 
 ```json
-{ "service": "base", "status": "ok", "uptime_seconds": 1234 }
+{
+	"service": "base",
+	"status": "ok",
+	"uptime_seconds": 1234,
+	"load": { "active_tasks": 12, "max_concurrent_tasks": 100 }
+}
 ```
+
+#### Two-phase commit (reinforce)
+
+A reinforce changes two databases, Resource's (the resources) and Base's (the barricade). Base is the coordinator; the steps to Resource go through the Broker as `/send/resource/...`.
+
+```text
+Base (coordinator)                     Resource Service              Base database
+  phase 1 -- POST /api/resource-transactions/prepare --> reserve resources (vote)
+          -- UPDATE room and base; PREPARE TRANSACTION ----------------------> (vote)
+  phase 2 -- COMMIT PREPARED -------------------------------------------------->
+          -- POST /api/resource-transactions/{transaction_id}/commit --> deduct
+  a "no" in phase 1 (422, no answer, timeout):
+          -- ROLLBACK PREPARED and POST .../{transaction_id}/abort: nothing changes
+```
+
+Every attempt is logged in Base's `ReinforceTransactions` table, so a replica that stops mid-way is finished by the recovery (every 10 seconds): an attempt without a decision is rolled back, a decided one is committed. Prepared transactions are replicated to the standbys and survive a database failover.
+
+#### Facility upgrade saga
+
+The Broker is the coordinator: it keeps every saga in SQLite, retries a step that gets no answer and continues after a restart. Base provides the two steps it needs under `/internal`, which the Gateway does not route; the Broker calls them as `/send/base/internal/...`. Both are keyed by the saga id, so a repeated step changes nothing the second time.
+
+```text
+Broker (coordinator)
+  1.  POST /internal/facility-upgrades                  Base: level +1, answers the cost
+  2.  POST /api/resource-transactions/consume           Resource: charges the player (transaction_id = saga id)
+      refused (422) -->
+  1'. POST /internal/facility-upgrades/{saga_id}/revert Base: level -1
+```
+
+| Endpoint | Does | Answers |
+| -------- | ---- | ------- |
+| `POST /internal/facility-upgrades` | Step 1: raises the facility one level | `200` applied (also for a repeat); `404` unknown base or facility; `409` `insufficient_resources` at level 10, `saga_step_reverted` when the saga was already compensated |
+| `POST /internal/facility-upgrades/{saga_id}/revert` | Compensation: lowers the level again (never below 1) | `200` reverted, never refused; a revert of a saga never applied is recorded, so a late apply is refused |
+
+Apply payload:
+
+```json
+{ "saga_id": "saga-uuid-901", "base_id": "base-uuid-001", "facility_id": "facility-uuid-301" }
+```
+
+Both routes answer with the step (`state` is `applied` or `reverted`):
+
+```json
+{
+	"saga_id": "saga-uuid-901",
+	"state": "applied",
+	"base_id": "base-uuid-001",
+	"facility_id": "facility-uuid-301",
+	"player_id": "player-uuid-123",
+	"type": "crafting_station",
+	"from_level": 1,
+	"level": 2,
+	"resources_cost": { "metal_scraps": 15, "paper": 5 },
+	"resource_items": [
+		{ "resource_type": "metal", "quantity": 15 },
+		{ "resource_type": "paper", "quantity": 5 }
+	]
+}
+```
+
+`resource_items` is the cost in Resource Service's names, the body of the Broker's charge step.
 
 ---
 
@@ -1837,10 +1981,62 @@ Does not own exam/level/unlock progress - Exam Service and Player Service own it
 
 ### Endpoints
 
+Every endpoint is reached through the Gateway. Recipes are the resource this service owns outright, so they are exposed as full CRUD. A call to another service that cannot be completed answers `503 service_unavailable`, `504 upstream_timeout` or `502 upstream_error`.
+
+#### Create Recipe
+
+`POST /api/recipes`
+Description: Registers a new recipe. Names are unique; `unlock_condition` is optional and defaults to `none`.
+
+Payload:
+
+```json
+{
+	"name": "barricade_kit",
+	"inputs": [
+		{ "resource": "wood", "amount": 10 },
+		{ "resource": "metal_scraps", "amount": 5 }
+	],
+	"output": { "item": "barricade_kit", "quantity": 1 },
+	"unlock_condition": { "type": "exam_passed", "course_id": "math_analysis" }
+}
+```
+
+| `unlock_condition.type` | Extra field | Meaning                                    |
+| ----------------------- | ----------- | ------------------------------------------ |
+| `none`                  | —           | Available to every player                  |
+| `exam_passed`           | `course_id` | Requires a passed exam for that course     |
+| `level_reached`         | `level`     | Requires the player to have reached a level |
+
+Success Response (201 Created): the recipe, in the shape of [Get Recipe Detail](#get-recipe-detail), with a `Location` header.
+
+Error Responses: `400 Bad Request` — `invalid_recipe` (missing name or output, no inputs, a resource listed twice, an amount or quantity below 1, a condition without its extra field). `409 Conflict` — `duplicate_recipe_name`.
+
+#### List Recipes
+
+`GET /api/recipes`
+Description: Returns every recipe, ordered by name. Answered from the [response cache](#response-cache); creating, changing or deleting a recipe clears it.
+
+Success Response (200 OK):
+
+```json
+{
+	"recipes": [
+		{
+			"recipe_id": "recipe-uuid-701",
+			"name": "barricade_kit",
+			"inputs": [{ "resource": "wood", "amount": 10 }],
+			"output": { "item": "barricade_kit", "quantity": 1 },
+			"unlock_condition": { "type": "none", "course_id": null, "level": null }
+		}
+	]
+}
+```
+
 #### List Available Recipes for a Player
 
 `GET /api/players/{player_id}/recipes/available`
-Description: Returns recipes currently unlocked for the given player, after checking exam/level/wing conditions against the Exam and Player Services.
+Description: Returns recipes currently unlocked for the given player, after checking exam/level conditions against the Exam and Player Services. Entries leave out `unlock_condition`. Never cached, because the answer depends on progress other services own.
 
 Success Response (200 OK):
 
@@ -1864,7 +2060,7 @@ Success Response (200 OK):
 #### Get Recipe Detail
 
 `GET /api/recipes/{recipe_id}`
-Description: Returns full detail of a single recipe, including its unlock condition.
+Description: Returns full detail of a single recipe, including its unlock condition. Answered from the [response cache](#response-cache); changing or deleting the recipe clears its entry.
 
 Success Response (200 OK):
 
@@ -1877,16 +2073,43 @@ Success Response (200 OK):
 		{ "resource": "wood", "amount": 2 }
 	],
 	"output": { "item": "exam_cheat_sheet", "quantity": 1 },
-	"unlock_condition": { "type": "exam_passed", "course_id": "math_analysis" }
+	"unlock_condition": { "type": "exam_passed", "course_id": "math_analysis", "level": null }
 }
 ```
 
-Error Responses: `404 Not Found` — unknown recipe.
+Error Responses: `404 Not Found` — `recipe_not_found`.
+
+#### Update Recipe
+
+`PUT /api/recipes/{recipe_id}`
+Description: Updates a recipe. Every field is optional and only the ones supplied change; `inputs` replaces the whole list.
+
+Payload:
+
+```json
+{
+	"name": "reinforced_barricade_kit",
+	"inputs": [{ "resource": "wood", "amount": 20 }],
+	"output": { "item": "reinforced_barricade_kit", "quantity": 2 },
+	"unlock_condition": { "type": "level_reached", "level": 5 }
+}
+```
+
+Success Response (200 OK): the updated recipe.
+
+Error Responses: `400 Bad Request` — `invalid_recipe`. `404 Not Found` — `recipe_not_found`. `409 Conflict` — `duplicate_recipe_name`.
+
+#### Delete Recipe
+
+`DELETE /api/recipes/{recipe_id}`
+Description: Deletes a recipe and its inputs.
+
+Success Response: `204 No Content`. Error Responses: `404 Not Found` — `recipe_not_found`.
 
 #### Craft an Item
 
 `POST /api/crafting/craft`
-Description: Attempts to craft an item. Validates the unlock condition, deducts resources via the Resource Service, and publishes the item as an `item_crafted` event for the Player Service to apply; Player is not subscribed yet (see [Events](#events)). Idempotent by `idempotency_key`, so retries or reconnects can't double-craft.
+Description: Crafts an item. Validates the unlock condition, then takes the materials in the Resource Service and records the craft here as one [two-phase commit](#two-phase-commit-craft): either both change or neither does. Then publishes the item as an `item_crafted` event for the Player Service to apply; Player is not subscribed yet (see [Events](#events)). Idempotent by `idempotency_key`, so retries or reconnects can't double-craft; a key whose craft was refused is not recorded and can be sent again.
 
 Payload:
 
@@ -1915,22 +2138,46 @@ Success Response (200 OK) — duplicate request, same `idempotency_key`:
 { "craft_id": "craft-uuid-801", "status": "already_processed" }
 ```
 
-Error Responses: `409 Conflict` — recipe locked or insufficient resources.
+Error Responses: `400 Bad Request` — `invalid_craft_request` (missing `player_id`, `recipe_id` or `idempotency_key`). `404 Not Found` — `recipe_not_found` or `player_not_found`. `409 Conflict` — `recipe_locked` or `insufficient_resources`.
 
 ```json
 { "error": "recipe_locked", "reason": "exam_not_passed", "required_course_id": "math_analysis" }
 ```
 
+A `level_reached` lock answers `"reason": "level_too_low"` with `required_level` instead of `required_course_id`.
+
 #### Service Status
 
 `GET /api/status`
-Description: Health check.
+Description: Health check, read by Discovery. Not reachable through the Gateway, which answers `/api/status` itself.
 
 Success Response (200 OK):
 
 ```json
-{ "service": "crafting", "status": "ok", "uptime_seconds": 1234 }
+{
+	"service": "crafting",
+	"status": "ok",
+	"uptime_seconds": 1234,
+	"load": { "active_tasks": 12, "max_concurrent_tasks": 100 }
+}
 ```
+
+#### Two-phase commit (craft)
+
+A craft changes two databases, Resource's (the materials) and Crafting's (the craft record). Crafting is the coordinator; the steps to Resource go through the Broker as `/send/resource/...`.
+
+```text
+Crafting (coordinator)                 Resource Service              Crafting database
+  phase 1 -- POST /api/resource-transactions/prepare --> reserve materials (vote)
+          -- INSERT craft record; PREPARE TRANSACTION -----------------------> (vote)
+  phase 2 -- COMMIT PREPARED -------------------------------------------------->
+          -- POST /api/resource-transactions/{transaction_id}/commit --> deduct
+          -- publish item-crafted
+  a "no" in phase 1 (422, no answer, timeout):
+          -- ROLLBACK PREPARED and POST .../{transaction_id}/abort: nothing changes
+```
+
+Every attempt is logged in Crafting's `CraftTransactions` table, so a replica that stops mid-way is finished by the recovery (every 10 seconds): an attempt without a decision is rolled back, a decided one is committed and its event published. Prepared transactions are replicated to the standbys and survive a database failover.
 
 ## ETL Service
 
