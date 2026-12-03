@@ -10,6 +10,162 @@ x-system-logging: &system-logging
         syslog-format: rfc5424micro
         tag: "{{.Name}}"
 
+# Every cache node runs the same Redis; only the name differs.
+x-cache-node: &cache-node
+    logging: *system-logging
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+        test: ["CMD", "redis-cli", "ping"]
+        interval: 5s
+        timeout: 3s
+        retries: 10
+
+# Every node of a database cluster runs the same image: Postgres with repmgr,
+# which streams each write to the standbys and promotes one of them when the
+# primary stops answering. The old primary rejoins as a standby when it is back.
+x-base-db: &base-db
+    logging: *system-logging
+    image: bitnamilegacy/postgresql-repmgr:17.6.0-debian-12-r2
+    restart: unless-stopped
+    depends_on:
+        broker:
+            condition: service_healthy
+    healthcheck:
+        test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${BASE_POSTGRES_USER} -d ${BASE_POSTGRES_DB}"]
+        interval: 5s
+        timeout: 5s
+        retries: 20
+    # A reinforce is a two-phase commit that Base prepares with PREPARE TRANSACTION; see the
+    # same setting on the crafting-db nodes below.
+    configs:
+        - source: prepared-transactions
+          target: /opt/bitnami/postgresql/conf/conf.d/prepared-transactions.conf
+
+x-base-db-env: &base-db-env
+    POSTGRESQL_DATABASE: ${BASE_POSTGRES_DB}
+    POSTGRESQL_USERNAME: ${BASE_POSTGRES_USER}
+    POSTGRESQL_PASSWORD: ${BASE_POSTGRES_PASSWORD}
+    POSTGRESQL_POSTGRES_PASSWORD: ${BASE_POSTGRES_ADMIN_PASSWORD}
+    REPMGR_PASSWORD: ${BASE_REPMGR_PASSWORD}
+    # Only read on the very first start, to pick who initializes the cluster;
+    # after a failover the nodes find the current primary themselves.
+    REPMGR_PRIMARY_HOST: base-db-1
+    REPMGR_PARTNER_NODES: base-db-1,base-db-2,base-db-3
+    REPMGR_PORT_NUMBER: 5432
+
+x-crafting-db: &crafting-db
+    logging: *system-logging
+    image: bitnamilegacy/postgresql-repmgr:17.6.0-debian-12-r2
+    restart: unless-stopped
+    depends_on:
+        broker:
+            condition: service_healthy
+    healthcheck:
+        test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${CRAFTING_POSTGRES_USER} -d ${CRAFTING_POSTGRES_DB}"]
+        interval: 5s
+        timeout: 5s
+        retries: 20
+    # A craft is a two-phase commit that Crafting prepares with PREPARE TRANSACTION, which
+    # Postgres refuses while max_prepared_transactions is 0. The image's postgresql.conf reads
+    # conf.d (it ignores POSTGRESQL_EXTRA_FLAGS under repmgr). Every node gets it: a standby
+    # needs at least the primary's value to replay its WAL.
+    configs:
+        - source: prepared-transactions
+          target: /opt/bitnami/postgresql/conf/conf.d/prepared-transactions.conf
+
+x-crafting-db-env: &crafting-db-env
+    POSTGRESQL_DATABASE: ${CRAFTING_POSTGRES_DB}
+    POSTGRESQL_USERNAME: ${CRAFTING_POSTGRES_USER}
+    POSTGRESQL_PASSWORD: ${CRAFTING_POSTGRES_PASSWORD}
+    POSTGRESQL_POSTGRES_PASSWORD: ${CRAFTING_POSTGRES_ADMIN_PASSWORD}
+    REPMGR_PASSWORD: ${CRAFTING_REPMGR_PASSWORD}
+    # Only read on the very first start, to pick who initializes the cluster;
+    # after a failover the nodes find the current primary themselves.
+    REPMGR_PRIMARY_HOST: crafting-db-1
+    REPMGR_PARTNER_NODES: crafting-db-1,crafting-db-2,crafting-db-3
+    REPMGR_PORT_NUMBER: 5432
+
+x-zombie-cluster: &zombie-cluster
+    image: bitnamilegacy/postgresql-repmgr:17.6.0-debian-12-r2
+    platform: linux/amd64
+    entrypoint: ["/bin/bash", "/config/postgres-start.sh"]
+    logging: *system-logging
+    restart: unless-stopped
+    healthcheck:
+        test: ["CMD-SHELL", "test -f /opt/bitnami/postgresql/tmp/.initialized && pg_isready -h 127.0.0.1 -U ${ZOMBIE_POSTGRES_USER} -d ${ZOMBIE_POSTGRES_DB}"]
+        interval: 5s
+        timeout: 3s
+        retries: 30
+        start_period: 90s
+
+x-zombie-cluster-env: &zombie-cluster-env
+    POSTGRESQL_DATABASE: ${ZOMBIE_POSTGRES_DB}
+    POSTGRESQL_USERNAME: ${ZOMBIE_POSTGRES_USER}
+    POSTGRESQL_PASSWORD: ${ZOMBIE_POSTGRES_PASSWORD}
+    POSTGRESQL_POSTGRES_PASSWORD: ${ZOMBIE_POSTGRES_ADMIN_PASSWORD}
+    REPMGR_PASSWORD: ${ZOMBIE_REPMGR_PASSWORD}
+    REPMGR_PRIMARY_HOST: zombie-db-1
+    REPMGR_PARTNER_NODES: zombie-db-1,zombie-db-2,zombie-db-3
+    REPMGR_NODE_PRIORITY: "100"
+    REPMGR_FENCE_OLD_PRIMARY: "yes"
+    REPMGR_CHILD_NODES_DISCONNECT_TIMEOUT: "60"
+    PGOPTIONS: "-c synchronous_commit=local" # repmgr metadata only; API writes stay synchronous
+    REPMGR_CONNECT_TIMEOUT: "2"
+    REPMGR_RECONNECT_ATTEMPTS: "3"
+    REPMGR_RECONNECT_INTERVAL: "2"
+    POSTGRESQL_NUM_SYNCHRONOUS_REPLICAS: "1"
+    POSTGRESQL_SYNCHRONOUS_REPLICAS_MODE: ANY
+    POSTGRESQL_SYNCHRONOUS_COMMIT_MODE: "on"
+
+x-resource-cluster: &resource-cluster
+    image: bitnamilegacy/postgresql-repmgr:17.6.0-debian-12-r2
+    platform: linux/amd64
+    entrypoint: ["/bin/bash", "/config/postgres-start.sh"]
+    logging: *system-logging
+    restart: unless-stopped
+    healthcheck:
+        test: ["CMD-SHELL", "test -f /opt/bitnami/postgresql/tmp/.initialized && pg_isready -h 127.0.0.1 -U ${RESOURCE_POSTGRES_USER} -d ${RESOURCE_POSTGRES_DB}"]
+        interval: 5s
+        timeout: 3s
+        retries: 30
+        start_period: 90s
+
+x-resource-cluster-env: &resource-cluster-env
+    POSTGRESQL_DATABASE: ${RESOURCE_POSTGRES_DB}
+    POSTGRESQL_USERNAME: ${RESOURCE_POSTGRES_USER}
+    POSTGRESQL_PASSWORD: ${RESOURCE_POSTGRES_PASSWORD}
+    POSTGRESQL_POSTGRES_PASSWORD: ${RESOURCE_POSTGRES_ADMIN_PASSWORD}
+    REPMGR_PASSWORD: ${RESOURCE_REPMGR_PASSWORD}
+    REPMGR_PRIMARY_HOST: resource-db-1
+    REPMGR_PARTNER_NODES: resource-db-1,resource-db-2,resource-db-3
+    REPMGR_NODE_PRIORITY: "100"
+    REPMGR_FENCE_OLD_PRIMARY: "yes"
+    REPMGR_CHILD_NODES_DISCONNECT_TIMEOUT: "60"
+    PGOPTIONS: "-c synchronous_commit=local" # repmgr metadata only; API writes stay synchronous
+    REPMGR_CONNECT_TIMEOUT: "2"
+    REPMGR_RECONNECT_ATTEMPTS: "3"
+    REPMGR_RECONNECT_INTERVAL: "2"
+    POSTGRESQL_NUM_SYNCHRONOUS_REPLICAS: "1"
+    POSTGRESQL_SYNCHRONOUS_REPLICAS_MODE: ANY
+    POSTGRESQL_SYNCHRONOUS_COMMIT_MODE: "on"
+
+
+
+x-rqlite: &rqlite
+  image: rqlite/rqlite:10.3.6
+  restart: unless-stopped
+  depends_on:
+    broker:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:4001/readyz"]
+    interval: 3s
+    timeout: 2s
+    retries: 20
+    start_period: 10s
+
 services:
     # ---------------------------------------------------------------------
     # Gateway
@@ -32,7 +188,7 @@ services:
     # Message Broker: routing, breakers, durable event queues and system logs.
     broker:
         logging: *system-logging
-        image: ${BROKER_IMAGE:-adrianburduja/messege-broker:4.1.1-dev}
+        image: ${BROKER_IMAGE:-adrianburduja/messege-broker:5.0.0}
         container_name: cpr-broker
         restart: unless-stopped
         environment:
@@ -121,41 +277,70 @@ services:
             - "8500:8080"
 
     # ---------------------------------------------------------------------
+    # Response cache
+    # ---------------------------------------------------------------------
+    # Three Redis nodes. Base and Crafting shard their GET answers over them by consistent
+    # hashing: every key has one node, the same for every replica, and when a node stops
+    # only its keys move to the next one. Each service keeps its keys under its own prefix.
+    # Nothing is kept for good: no volume, no persistence, and the least recently used keys
+    # go when a node's memory limit is reached. The services do not wait for the nodes
+    # (no depends_on): without them they read the database.
+    cache-1:
+        <<: *cache-node
+        container_name: cpr-cache-1
+
+    cache-2:
+        <<: *cache-node
+        container_name: cpr-cache-2
+
+    cache-3:
+        <<: *cache-node
+        container_name: cpr-cache-3
+
+    # ---------------------------------------------------------------------
     # Base Service
     # ---------------------------------------------------------------------
-    base-db:
-        logging: *system-logging
-        depends_on:
-            broker:
-                condition: service_healthy
-        image: postgres:16
-        container_name: cpr-base-postgres
-        restart: unless-stopped
+    base-db-1:
+        <<: *base-db
+        container_name: cpr-base-db-1
         environment:
-            POSTGRES_DB: ${BASE_POSTGRES_DB}
-            POSTGRES_USER: ${BASE_POSTGRES_USER}
-            POSTGRES_PASSWORD: ${BASE_POSTGRES_PASSWORD}
-        ports:
-            - "127.0.0.1:5432:5432"
+            <<: *base-db-env
+            REPMGR_NODE_NAME: base-db-1
+            REPMGR_NODE_NETWORK_NAME: base-db-1
         volumes:
-            - base_pgdata:/var/lib/postgresql/data
-        healthcheck:
-            test: ["CMD-SHELL", "pg_isready -U ${BASE_POSTGRES_USER} -d ${BASE_POSTGRES_DB}"]
-            interval: 10s
-            timeout: 5s
-            retries: 5
+            - base_db_1:/bitnami/postgresql
+    base-db-2:
+        <<: *base-db
+        container_name: cpr-base-db-2
+        environment:
+            <<: *base-db-env
+            REPMGR_NODE_NAME: base-db-2
+            REPMGR_NODE_NETWORK_NAME: base-db-2
+        volumes:
+            - base_db_2:/bitnami/postgresql
+    base-db-3:
+        <<: *base-db
+        container_name: cpr-base-db-3
+        environment:
+            <<: *base-db-env
+            REPMGR_NODE_NAME: base-db-3
+            REPMGR_NODE_NETWORK_NAME: base-db-3
+        volumes:
+            - base_db_3:/bitnami/postgresql
 
     base-api:
         logging: *system-logging
-        image: ion04/base-service:4.1.0
+        image: ion04/base-service:5.3.0
         restart: unless-stopped
-        # Two instances sharing base-db. No container_name and no host port:
+        # Two instances sharing the base-db cluster. No container_name and no host port:
         # replicas cannot share either, so Base is reached through the Gateway.
         deploy:
             replicas: 2
         environment:
             ASPNETCORE_ENVIRONMENT: Production
-            ConnectionStrings__DefaultConnection: Host=base-db;Port=5432;Database=${BASE_POSTGRES_DB};Username=${BASE_POSTGRES_USER};Password=${BASE_POSTGRES_PASSWORD}
+            # Npgsql tries the nodes in order and keeps the one that accepts
+            # writes, so after a failover Base follows the new primary by itself.
+            ConnectionStrings__DefaultConnection: Host=base-db-1,base-db-2,base-db-3;Port=5432;Database=${BASE_POSTGRES_DB};Username=${BASE_POSTGRES_USER};Password=${BASE_POSTGRES_PASSWORD};Target Session Attributes=primary
             # Every call to World and Resource goes through the Broker.
             # Required: the service refuses to start without it.
             BROKER_URL: http://broker:8080
@@ -165,42 +350,57 @@ services:
             BROKER_GRPC_ADDR: broker:50050
             # Each replica registers here on startup so the Broker can find it.
             DISCOVERY_URL: http://discovery:8080
+            # GET /api/bases/{id} is answered from these Redis nodes, sharded by consistent
+            # hashing. Optional: without it every read goes to the database.
+            REDIS_ADDR: cache-1:6379,cache-2:6379,cache-3:6379
+            # Only the cache's logs at Debug: which node every base was read from or stored on.
+            Logging__LogLevel__src.Infrastructure.Caching: Debug
         depends_on:
             broker:
                 condition: service_healthy
-            base-db:
+            base-db-1:
+                condition: service_healthy
+            base-db-2:
+                condition: service_healthy
+            base-db-3:
                 condition: service_healthy
 
     # ---------------------------------------------------------------------
     # Crafting Service
     # ---------------------------------------------------------------------
-    crafting-db:
-        logging: *system-logging
-        depends_on:
-            broker:
-                condition: service_healthy
-        image: postgres:17
-        container_name: cpr-crafting-postgres
-        restart: unless-stopped
+    crafting-db-1:
+        <<: *crafting-db
+        container_name: cpr-crafting-db-1
         environment:
-            POSTGRES_DB: ${CRAFTING_POSTGRES_DB}
-            POSTGRES_USER: ${CRAFTING_POSTGRES_USER}
-            POSTGRES_PASSWORD: ${CRAFTING_POSTGRES_PASSWORD}
-        ports:
-            - "127.0.0.1:5433:5432"
+            <<: *crafting-db-env
+            REPMGR_NODE_NAME: crafting-db-1
+            REPMGR_NODE_NETWORK_NAME: crafting-db-1
         volumes:
-            - crafting_pgdata:/var/lib/postgresql/data
-        healthcheck:
-            test: ["CMD-SHELL", "pg_isready -U ${CRAFTING_POSTGRES_USER} -d ${CRAFTING_POSTGRES_DB}"]
-            interval: 5s
-            timeout: 5s
-            retries: 10
+            - crafting_db_1:/bitnami/postgresql
+    crafting-db-2:
+        <<: *crafting-db
+        container_name: cpr-crafting-db-2
+        environment:
+            <<: *crafting-db-env
+            REPMGR_NODE_NAME: crafting-db-2
+            REPMGR_NODE_NETWORK_NAME: crafting-db-2
+        volumes:
+            - crafting_db_2:/bitnami/postgresql
+    crafting-db-3:
+        <<: *crafting-db
+        container_name: cpr-crafting-db-3
+        environment:
+            <<: *crafting-db-env
+            REPMGR_NODE_NAME: crafting-db-3
+            REPMGR_NODE_NETWORK_NAME: crafting-db-3
+        volumes:
+            - crafting_db_3:/bitnami/postgresql
 
     crafting-api:
         logging: *system-logging
-        image: ion04/crafting-service:4.2.0
+        image: ion04/crafting-service:5.3.0
         restart: unless-stopped
-        # Two instances sharing crafting-db. No container_name and no host port:
+        # Two instances sharing the crafting-db cluster. No container_name and no host port:
         # replicas cannot share either, so Crafting is reached through the Gateway.
         deploy:
             replicas: 2
@@ -208,7 +408,9 @@ services:
             POSTGRES_DB: ${CRAFTING_POSTGRES_DB}
             POSTGRES_USER: ${CRAFTING_POSTGRES_USER}
             POSTGRES_PASSWORD: ${CRAFTING_POSTGRES_PASSWORD}
-            POSTGRES_HOST: crafting-db
+            # Every node of the cluster: Crafting connects to the one that accepts
+            # writes, so after a failover it follows the new primary by itself.
+            POSTGRES_HOST: crafting-db-1,crafting-db-2,crafting-db-3
             POSTGRES_PORT: 5432
             # Every call to Resource, Player and Exam goes through the Broker.
             # Required: the service refuses to start without it.
@@ -219,16 +421,27 @@ services:
             BROKER_GRPC_ADDR: broker:50050
             # Each replica registers here on startup so the Broker can find it.
             DISCOVERY_URL: http://discovery:8080
+            # GET /api/recipes and GET /api/recipes/{id} are answered from these Redis nodes,
+            # sharded by consistent hashing. Optional: without it every read goes to the database.
+            REDIS_ADDR: cache-1:6379,cache-2:6379,cache-3:6379
+            # Only the cache's logs at Debug: which node every recipe was read from or stored on.
+            Logging__LogLevel__src.Infrastructure.Caching: Debug
         depends_on:
             broker:
                 condition: service_healthy
-            crafting-db:
+            crafting-db-1:
+                condition: service_healthy
+            crafting-db-2:
+                condition: service_healthy
+            crafting-db-3:
                 condition: service_healthy
 
     # ---------------------------------------------------------------------
     # Zombie Service
     # ---------------------------------------------------------------------
+    # Retained only for a deliberate dump/restore from the old single database.
     zombie-db:
+        profiles: [legacy-databases]
         logging: *system-logging
         depends_on:
             broker:
@@ -250,29 +463,67 @@ services:
             timeout: 5s
             retries: 5
 
+    zombie-db-1:
+        <<: *zombie-cluster
+        environment:
+            <<: *zombie-cluster-env
+            REPMGR_NODE_NAME: zombie-db-1
+            REPMGR_NODE_NETWORK_NAME: zombie-db-1
+        volumes:
+            - zombie_db_1:/bitnami/postgresql
+            - ./deploy/postgres-start.sh:/config/postgres-start.sh:ro
+
+    zombie-db-2:
+        <<: *zombie-cluster
+        environment:
+            <<: *zombie-cluster-env
+            REPMGR_NODE_NAME: zombie-db-2
+            REPMGR_NODE_NETWORK_NAME: zombie-db-2
+        volumes:
+            - zombie_db_2:/bitnami/postgresql
+            - ./deploy/postgres-start.sh:/config/postgres-start.sh:ro
+
+    zombie-db-3:
+        <<: *zombie-cluster
+        environment:
+            <<: *zombie-cluster-env
+            REPMGR_NODE_NAME: zombie-db-3
+            REPMGR_NODE_NETWORK_NAME: zombie-db-3
+        volumes:
+            - zombie_db_3:/bitnami/postgresql
+            - ./deploy/postgres-start.sh:/config/postgres-start.sh:ro
+
     zombie-api:
         logging: *system-logging
-        image: susanito88/zombie-service:4.0.1
+        image: susanito88/zombie-service:5.0.0
         restart: unless-stopped
-        # Two instances sharing zombie-db. No container_name and no host port:
+        # Two instances sharing the zombie database cluster. No container_name and no host port:
         # replicas cannot share either, so Zombie is reached through the Gateway.
         deploy:
             replicas: 2
         environment:
-            ConnectionStrings__Database: Host=zombie-db;Port=5432;Database=${ZOMBIE_POSTGRES_DB};Username=${ZOMBIE_POSTGRES_USER};Password=${ZOMBIE_POSTGRES_PASSWORD}
+            ConnectionStrings__Database: Host=zombie-db-1,zombie-db-2,zombie-db-3;Target Session Attributes=primary;Host Recheck Seconds=1;Timeout=3;Port=5432;Database=${ZOMBIE_POSTGRES_DB};Username=${ZOMBIE_POSTGRES_USER};Password=${ZOMBIE_POSTGRES_PASSWORD}
+            REDIS_ADDR: cache-1:6379,cache-2:6379,cache-3:6379
+            Cache__TtlSeconds: "60"
             Database__ApplyMigrationsOnStartup: "true"
             # Each replica registers here on startup so the Broker can find it.
             DISCOVERY_URL: http://discovery:8080
         depends_on:
             broker:
                 condition: service_healthy
-            zombie-db:
+            zombie-db-1:
+                condition: service_healthy
+            zombie-db-2:
+                condition: service_healthy
+            zombie-db-3:
                 condition: service_healthy
 
     # ---------------------------------------------------------------------
     # Resource Service
     # ---------------------------------------------------------------------
+    # Retained only for a deliberate dump/restore from the old single database.
     resource-db:
+        profiles: [legacy-databases]
         logging: *system-logging
         depends_on:
             broker:
@@ -294,56 +545,118 @@ services:
             timeout: 5s
             retries: 5
 
+    resource-db-1:
+        <<: *resource-cluster
+        environment:
+            <<: *resource-cluster-env
+            REPMGR_NODE_NAME: resource-db-1
+            REPMGR_NODE_NETWORK_NAME: resource-db-1
+        volumes:
+            - resource_db_1:/bitnami/postgresql
+            - ./deploy/postgres-start.sh:/config/postgres-start.sh:ro
+
+    resource-db-2:
+        <<: *resource-cluster
+        environment:
+            <<: *resource-cluster-env
+            REPMGR_NODE_NAME: resource-db-2
+            REPMGR_NODE_NETWORK_NAME: resource-db-2
+        volumes:
+            - resource_db_2:/bitnami/postgresql
+            - ./deploy/postgres-start.sh:/config/postgres-start.sh:ro
+
+    resource-db-3:
+        <<: *resource-cluster
+        environment:
+            <<: *resource-cluster-env
+            REPMGR_NODE_NAME: resource-db-3
+            REPMGR_NODE_NETWORK_NAME: resource-db-3
+        volumes:
+            - resource_db_3:/bitnami/postgresql
+            - ./deploy/postgres-start.sh:/config/postgres-start.sh:ro
+
     resource-api:
         logging: *system-logging
-        image: susanito88/resource-service:4.0.0
+        image: susanito88/resource-service:5.1.0
         restart: unless-stopped
-        # Two instances sharing resource-db. No container_name and no host port:
+        # Two instances sharing the resource database cluster. No container_name and no host port:
         # replicas cannot share either, so Resource is reached through the Gateway.
         deploy:
             replicas: 2
         environment:
-            ConnectionStrings__Database: Host=resource-db;Port=5432;Database=${RESOURCE_POSTGRES_DB};Username=${RESOURCE_POSTGRES_USER};Password=${RESOURCE_POSTGRES_PASSWORD}
+            ConnectionStrings__Database: Host=resource-db-1,resource-db-2,resource-db-3;Target Session Attributes=primary;Host Recheck Seconds=1;Timeout=3;Port=5432;Database=${RESOURCE_POSTGRES_DB};Username=${RESOURCE_POSTGRES_USER};Password=${RESOURCE_POSTGRES_PASSWORD}
+            REDIS_ADDR: cache-1:6379,cache-2:6379,cache-3:6379
+            Cache__TtlSeconds: "60"
             Database__ApplyMigrationsOnStartup: "true"
             # Each replica registers here on startup so the Broker can find it.
             DISCOVERY_URL: http://discovery:8080
         depends_on:
             broker:
                 condition: service_healthy
-            resource-db:
+            resource-db-1:
+                condition: service_healthy
+            resource-db-2:
+                condition: service_healthy
+            resource-db-3:
                 condition: service_healthy
 
     # ---------------------------------------------------------------------
     # Game Service
     # ---------------------------------------------------------------------
     game-db:
+        <<: *rqlite
         logging: *system-logging
-        depends_on:
-            broker:
-                condition: service_healthy
-        image: rqlite/rqlite:10.3.6
-        container_name: cpr-game-db
-        restart: unless-stopped
         command:
-            - -node-id=game
+            - -fk
+            - -node-id=game-db
             - -http-addr=0.0.0.0:4001
             - -http-adv-addr=game-db:4001
             - -raft-addr=0.0.0.0:4002
             - -raft-adv-addr=game-db:4002
+            - -bootstrap-expect=3
+            - -join=game-db:4002,game-db2:4002,game-db3:4002
         volumes:
             - game-data:/rqlite/file
         ports:
-            - "127.0.0.1:4004:4001"   # HTTP API — only needed on the host for local debugging
-        healthcheck:
-            test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:4001/readyz"]
-            interval: 3s
-            timeout: 2s
-            retries: 10
-            start_period: 5s
+            - "127.0.0.1:4004:4001" # HTTP API — only needed on the host for local debugging
+
+    game-db2:
+        <<: *rqlite
+        logging: *system-logging
+        command:
+            - -fk
+            - -node-id=game-db2
+            - -http-addr=0.0.0.0:4001
+            - -http-adv-addr=game-db2:4001
+            - -raft-addr=0.0.0.0:4002
+            - -raft-adv-addr=game-db2:4002
+            - -bootstrap-expect=3
+            - -join=game-db:4002,game-db2:4002,game-db3:4002
+        volumes:
+            - game-data2:/rqlite/file
+        ports:
+            - "127.0.0.1:4104:4001" # HTTP API — only needed on the host for local debugging
+
+    game-db3:
+        <<: *rqlite
+        logging: *system-logging
+        command:
+            - -fk
+            - -node-id=game-db3
+            - -http-addr=0.0.0.0:4001
+            - -http-adv-addr=game-db3:4001
+            - -raft-addr=0.0.0.0:4002
+            - -raft-adv-addr=game-db3:4002
+            - -bootstrap-expect=3
+            - -join=game-db:4002,game-db2:4002,game-db3:4002
+        volumes:
+            - game-data3:/rqlite/file
+        ports:
+            - "127.0.0.1:4204:4001" # HTTP API — only needed on the host for local debugging
 
     game-service-1:
         logging: *system-logging
-        image: adrianburduja/game-service:4.0.1
+        image: adrianburduja/game-service:5.0.1
         restart: unless-stopped
         depends_on:
             broker:
@@ -360,7 +673,7 @@ services:
             - "8086:8080"
     game-service-2:
         logging: *system-logging
-        image: adrianburduja/game-service:3.2.5
+        image: adrianburduja/game-service:5.0.1
         restart: unless-stopped
         depends_on:
             broker:
@@ -380,33 +693,55 @@ services:
     # Player Service
     # ---------------------------------------------------------------------
     player-db:
+        <<: *rqlite
         logging: *system-logging
-        depends_on:
-            broker:
-                condition: service_healthy
-        image: rqlite/rqlite:10.3.6
-        container_name: cpr-player-db
-        restart: unless-stopped
         command:
-            - -node-id=player
+            - -fk
+            - -node-id=player-db
             - -http-addr=0.0.0.0:4001
             - -http-adv-addr=player-db:4001
             - -raft-addr=0.0.0.0:4002
             - -raft-adv-addr=player-db:4002
+            - -bootstrap-expect=3
+            - -join=player-db:4002,player-db2:4002,player-db3:4002
         volumes:
             - player-data:/rqlite/file
         ports:
-            - "127.0.0.1:4002:4001"   # HTTP API — only needed on the host for local debugging
-        healthcheck:
-            test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:4001/readyz"]
-            interval: 3s
-            timeout: 2s
-            retries: 10
-            start_period: 5s
+            - "127.0.0.1:4002:4001" # HTTP API — only needed on the host for local debugging
+
+    player-db2:
+        <<: *rqlite
+        logging: *system-logging
+        command:
+            - -fk
+            - -node-id=player-db2
+            - -http-addr=0.0.0.0:4001
+            - -http-adv-addr=player-db2:4001
+            - -raft-addr=0.0.0.0:4002
+            - -raft-adv-addr=player-db2:4002
+            - -bootstrap-expect=3
+            - -join=player-db:4002,player-db2:4002,player-db3:4002
+        volumes:
+            - player-data2:/rqlite/file
+
+    player-db3:
+        <<: *rqlite
+        logging: *system-logging
+        command:
+            - -fk
+            - -node-id=player-db3
+            - -http-addr=0.0.0.0:4001
+            - -http-adv-addr=player-db3:4001
+            - -raft-addr=0.0.0.0:4002
+            - -raft-adv-addr=player-db3:4002
+            - -bootstrap-expect=3
+            - -join=player-db:4002,player-db2:4002,player-db3:4002
+        volumes:
+            - player-data3:/rqlite/file
 
     player-service:
         logging: *system-logging
-        image: adrianburduja/player-service:4.0.1
+        image: adrianburduja/player-service:5.0.1
         restart: unless-stopped
         depends_on:
             broker:
@@ -414,22 +749,22 @@ services:
             player-db:
                 condition: service_healthy
         deploy:
-          replicas: 2
+            replicas: 2
         environment:
             - DISCOVERY_URL=http://discovery:8080
             - DB_DSN=http://player-db:4001
+            - REDIS_ADDR=cache-1:6379,cache-2:6379,cache-3:6379
 
     # ---------------------------------------------------------------------
     # Exam Service
     # ---------------------------------------------------------------------
+    # exam-db, exam-db-2 and exam-db-3 are one rqlite cluster: every write is
+    # replicated over Raft, and when the leader stops the other two elect a new
+    # one. exam-db starts the cluster; the other two join it.
     exam-db:
+        <<: *rqlite
         logging: *system-logging
-        depends_on:
-            broker:
-                condition: service_healthy
-        image: rqlite/rqlite:10.3.6
         container_name: cpr-exam-rqlite
-        restart: unless-stopped
         command:
             - -node-id=exam
             - -http-addr=0.0.0.0:4001
@@ -440,22 +775,50 @@ services:
             - "127.0.0.1:4001:4001"
         volumes:
             - exam_rqlite_data:/rqlite/file
-        healthcheck:
-            test: ["CMD", "wget", "-qO-", "http://localhost:4001/readyz"]
-            interval: 10s
-            timeout: 5s
-            retries: 5
+
+    exam-db-2:
+        <<: *rqlite
+        logging: *system-logging
+        command:
+            - -node-id=exam-2
+            - -http-addr=0.0.0.0:4001
+            - -http-adv-addr=exam-db-2:4001
+            - -raft-addr=0.0.0.0:4002
+            - -raft-adv-addr=exam-db-2:4002
+            - -join=exam-db:4002
+        volumes:
+            - exam_rqlite_data_2:/rqlite/file
+
+    exam-db-3:
+        <<: *rqlite
+        logging: *system-logging
+        command:
+            - -node-id=exam-3
+            - -http-addr=0.0.0.0:4001
+            - -http-adv-addr=exam-db-3:4001
+            - -raft-addr=0.0.0.0:4002
+            - -raft-adv-addr=exam-db-3:4002
+            - -join=exam-db:4002
+        volumes:
+            - exam_rqlite_data_3:/rqlite/file
 
     exam-api:
         logging: *system-logging
-        image: gheorghe2973/exam-service:4.0.0
+        image: gheorghe2973/exam-service:5.3.0
         restart: unless-stopped
         # Two instances sharing exam-db. No container_name and no host port:
         # replicas cannot share either, so Exam is reached through the Gateway.
         deploy:
             replicas: 2
         environment:
-            RQLITE_URL: http://exam-db:4001
+            # Every node of the cluster: the service follows the leader.
+            RQLITE_URL: http://exam-db:4001,http://exam-db-2:4001,http://exam-db-3:4001
+            # Cached reads go to these Redis nodes, sharded by consistent hashing;
+            # the keys start with exam:. With the nodes down, reads go to rqlite.
+            REDIS_ADDR: cache-1:6379,cache-2:6379,cache-3:6379
+            # A passed exam is closed together with its section unlock in World
+            # through a two-phase commit; the steps go through the Broker.
+            WORLD_TRANSACTIONS_URL: http://broker:8080/send/world/internal/unlock-transactions
             # Both replicas seed at boot; rows that already exist are skipped.
             SEED_ON_START: "true"
             # exam-passed and achievement-unlocked are handed to the Broker over
@@ -472,14 +835,13 @@ services:
     # ---------------------------------------------------------------------
     # World Service
     # ---------------------------------------------------------------------
+    # world-db, world-db-2 and world-db-3 are one rqlite cluster: every write is
+    # replicated over Raft, and when the leader stops the other two elect a new
+    # one. world-db starts the cluster; the other two join it.
     world-db:
+        <<: *rqlite
         logging: *system-logging
-        depends_on:
-            broker:
-                condition: service_healthy
-        image: rqlite/rqlite:10.3.6
         container_name: cpr-world-rqlite
-        restart: unless-stopped
         command:
             - -node-id=world
             - -http-addr=0.0.0.0:4001
@@ -490,22 +852,47 @@ services:
             - "127.0.0.1:4003:4001"
         volumes:
             - world_rqlite_data:/rqlite/file
-        healthcheck:
-            test: ["CMD", "wget", "-qO-", "http://localhost:4001/readyz"]
-            interval: 10s
-            timeout: 5s
-            retries: 5
+
+    world-db-2:
+        <<: *rqlite
+        logging: *system-logging
+        command:
+            - -node-id=world-2
+            - -http-addr=0.0.0.0:4001
+            - -http-adv-addr=world-db-2:4001
+            - -raft-addr=0.0.0.0:4002
+            - -raft-adv-addr=world-db-2:4002
+            - -join=world-db:4002
+        volumes:
+            - world_rqlite_data_2:/rqlite/file
+
+    world-db-3:
+        <<: *rqlite
+        logging: *system-logging
+        command:
+            - -node-id=world-3
+            - -http-addr=0.0.0.0:4001
+            - -http-adv-addr=world-db-3:4001
+            - -raft-addr=0.0.0.0:4002
+            - -raft-adv-addr=world-db-3:4002
+            - -join=world-db:4002
+        volumes:
+            - world_rqlite_data_3:/rqlite/file
 
     world-api:
         logging: *system-logging
-        image: gheorghe2973/world-service:4.0.0
+        image: gheorghe2973/world-service:5.3.0
         restart: unless-stopped
         # Two instances sharing world-db. No container_name and no host port:
         # replicas cannot share either, so World is reached through the Gateway.
         deploy:
             replicas: 2
         environment:
-            RQLITE_URL: http://world-db:4001
+            # Every node of the cluster: the service follows the leader.
+            RQLITE_URL: http://world-db:4001,http://world-db-2:4001,http://world-db-3:4001
+            # Cached reads go to these Redis nodes, sharded by consistent hashing;
+            # the keys start with world:. With the nodes down, reads go to rqlite.
+            REDIS_ADDR: cache-1:6379,cache-2:6379,cache-3:6379
             # Both replicas seed at boot; rows that already exist are skipped.
             SEED_ON_START: "true"
             # section-unlocked is handed to the Broker over gRPC. exam-passed
@@ -520,15 +907,115 @@ services:
             world-db:
                 condition: service_healthy
 
+    # ---------------------------------------------------------------------
+    # Data Warehouse and ETL
+    # ---------------------------------------------------------------------
+    # Only etl-service writes here; no game service reads or writes it.
+    warehouse-db:
+        logging: *system-logging
+        depends_on:
+            broker:
+                condition: service_healthy
+        image: postgres:17
+        container_name: cpr-warehouse-postgres
+        restart: unless-stopped
+        environment:
+            POSTGRES_DB: ${WAREHOUSE_POSTGRES_DB}
+            POSTGRES_USER: ${WAREHOUSE_POSTGRES_USER}
+            POSTGRES_PASSWORD: ${WAREHOUSE_POSTGRES_PASSWORD}
+        ports:
+            - "127.0.0.1:5436:5432"
+        volumes:
+            - warehouse_pgdata:/var/lib/postgresql/data
+        healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U ${WAREHOUSE_POSTGRES_USER} -d ${WAREHOUSE_POSTGRES_DB}"]
+            interval: 5s
+            timeout: 5s
+            retries: 10
+
+    # Copies the data of every service database into warehouse-db every
+    # ETL_INTERVAL_SECONDS. Built from this repository, not pulled from Docker Hub.
+    # One instance only: a second one would load the same rows at the same time.
+    etl-service:
+        logging: *system-logging
+        build: ./services/etl-service
+        container_name: cpr-etl-service
+        restart: unless-stopped
+        environment:
+            ETL_INTERVAL_SECONDS: ${ETL_INTERVAL_SECONDS:-60}
+            WAREHOUSE_POSTGRES_HOST: warehouse-db
+            WAREHOUSE_POSTGRES_PORT: 5432
+            WAREHOUSE_POSTGRES_DB: ${WAREHOUSE_POSTGRES_DB}
+            WAREHOUSE_POSTGRES_USER: ${WAREHOUSE_POSTGRES_USER}
+            WAREHOUSE_POSTGRES_PASSWORD: ${WAREHOUSE_POSTGRES_PASSWORD}
+            # Sources on Postgres.
+            BASE_POSTGRES_HOST: base-db-1,base-db-2,base-db-3
+            BASE_POSTGRES_PORT: 5432
+            BASE_POSTGRES_DB: ${BASE_POSTGRES_DB}
+            BASE_POSTGRES_USER: ${BASE_POSTGRES_USER}
+            BASE_POSTGRES_PASSWORD: ${BASE_POSTGRES_PASSWORD}
+            CRAFTING_POSTGRES_HOST: crafting-db-1,crafting-db-2,crafting-db-3
+            CRAFTING_POSTGRES_PORT: 5432
+            CRAFTING_POSTGRES_DB: ${CRAFTING_POSTGRES_DB}
+            CRAFTING_POSTGRES_USER: ${CRAFTING_POSTGRES_USER}
+            CRAFTING_POSTGRES_PASSWORD: ${CRAFTING_POSTGRES_PASSWORD}
+            ZOMBIE_POSTGRES_HOST: zombie-db-1,zombie-db-2,zombie-db-3
+            ZOMBIE_POSTGRES_PORT: 5432
+            ZOMBIE_POSTGRES_DB: ${ZOMBIE_POSTGRES_DB}
+            ZOMBIE_POSTGRES_USER: ${ZOMBIE_POSTGRES_USER}
+            ZOMBIE_POSTGRES_PASSWORD: ${ZOMBIE_POSTGRES_PASSWORD}
+            RESOURCE_POSTGRES_HOST: resource-db-1,resource-db-2,resource-db-3
+            RESOURCE_POSTGRES_PORT: 5432
+            RESOURCE_POSTGRES_DB: ${RESOURCE_POSTGRES_DB}
+            RESOURCE_POSTGRES_USER: ${RESOURCE_POSTGRES_USER}
+            RESOURCE_POSTGRES_PASSWORD: ${RESOURCE_POSTGRES_PASSWORD}
+            # Sources on rqlite, read through its HTTP API.
+            GAME_RQLITE_URL: http://game-db:4001
+            PLAYER_RQLITE_URL: http://player-db:4001
+            EXAM_RQLITE_URL: http://exam-db:4001
+            WORLD_RQLITE_URL: http://world-db:4001
+        # Only the warehouse is required. A source database that is down fails
+        # its own part of the run; the other sources still load.
+        depends_on:
+            warehouse-db:
+                condition: service_healthy
+        ports:
+            - "127.0.0.1:8700:8080"
+
 volumes:
     broker_data:
-    base_pgdata:
-    crafting_pgdata:
+    base_db_1:
+    base_db_2:
+    base_db_3:
+    crafting_db_1:
+    crafting_db_2:
+    crafting_db_3:
     zombie_pgdata:
     resource_pgdata:
     game-data:
+    game-data2:
+    game-data3:
     player-data:
+    player-data2:
+    player-data3:
     exam_rqlite_data:
+    exam_rqlite_data_2:
+    exam_rqlite_data_3:
     world_rqlite_data:
+    world_rqlite_data_2:
+    world_rqlite_data_3:
     prometheus_data:
     grafana_data:
+    warehouse_pgdata:
+    zombie_db_1:
+    zombie_db_2:
+    zombie_db_3:
+    resource_db_1:
+    resource_db_2:
+    resource_db_3:
+
+# Written inline, so the setting needs no file of its own next to this one.
+configs:
+    prepared-transactions:
+        content: |
+            max_prepared_transactions = 10
