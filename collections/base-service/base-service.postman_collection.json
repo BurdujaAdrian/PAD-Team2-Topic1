@@ -2,7 +2,7 @@
     "info": {
         "_postman_id": "6f0c1f0e-5b1a-4a53-9a55-3c6a8f5b7d21",
         "name": "Base Service",
-        "description": "Test collection for the Base Service (`services/base-service`).\n\nBase runs as several replicas behind the Gateway. Every request goes to the Gateway (`baseUrl`, `http://localhost:8000`), which forwards to the Broker for load-based instance selection. Base calls World and Resource through the Broker (`BROKER_URL`) and publishes Kiki rewards to it as `kiki-reward-granted` events over gRPC. The whole stack therefore has to be running (`docker compose up -d` in the CPR).\n\nRun the folders top to bottom (or use the Collection Runner). **Discovery** checks the Base instances are registered, **Setup** registers a player and gives it resources, **Bases > Create Base** creates a base whose ids the later requests use, and **Cleanup** deletes everything the run created.\n\nTo see the balancing, follow `docker logs -f cpr-broker` while sending requests: every line names the instance a request went to. The second Kiki request, for example, usually lands on another replica and still sees the cooldown, because the state lives in the shared database.\n\nVariables: `baseUrl` is the Gateway (`http://localhost:8000`); `discoveryUrl` is the Discovery Service (`http://localhost:8500`). Base no longer publishes a port of its own.",
+        "description": "Test collection for the Base Service (`services/base-service`).\n\nBase runs as several replicas behind the Gateway. Every request goes to the Gateway (`baseUrl`, `http://localhost:8000`), which forwards to the Broker for load-based instance selection. Base calls World and Resource through the Broker (`BROKER_URL`) and publishes Kiki rewards to it as `kiki-reward-granted` events over gRPC. The whole stack therefore has to be running (`docker compose up -d` in the CPR).\n\nRun the folders top to bottom (or use the Collection Runner). **Discovery** checks the Base instances are registered, **Setup** registers a player and gives it resources, **Bases > Create Base** creates a base whose ids the later requests use, the three **Lab 5** folders show the cache, the two-phase commit of a reinforce and the saga of a facility upgrade, and **Cleanup** deletes everything the run created.\n\nTo see the balancing, follow `docker logs -f cpr-broker` while sending requests: every line names the instance a request went to. The second Kiki request, for example, usually lands on another replica and still sees the cooldown, because the state lives in the shared database.\n\nVariables: `baseUrl` is the Gateway (`http://localhost:8000`); `discoveryUrl` is the Discovery Service (`http://localhost:8500`); `brokerUrl` is the Message Broker (`http://localhost:8600`), read only for its sagas. Base no longer publishes a port of its own.",
         "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
     },
     "item": [
@@ -587,7 +587,7 @@
         },
         {
             "name": "Rooms",
-            "description": "Barricade reinforcement (max level 5). Resource costs come from the mocked Resource Service formula.",
+            "description": "Barricade reinforcement (max level 5). Base computes the cost; Resource Service decides whether the player can pay it.",
             "item": [
                 {
                     "name": "Reinforce Room",
@@ -1347,6 +1347,666 @@
             ]
         },
         {
+            "name": "Lab 5 - Cache",
+            "description": "Lab 5: `GET /api/bases/{base_id}` is answered from the Redis cache (three nodes, keys spread by consistent hashing). A write clears the entry, so a read after it never returns the old state, whichever replica answers. To see the hits and misses, follow `docker compose logs -f base-api` while sending these: every line names the key and the cache node that holds it.",
+            "item": [
+                {
+                    "name": "Get Base State - Fills the Cache",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"storage_capacity is 150 (set by Update Base)\", () => pm.expect(pm.response.json().storage_capacity).to.eql(150));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}"
+                            ]
+                        },
+                        "description": "The first read after a write is a cache miss: Base reads its database and stores the answer on the node the key hashes to. Sent again within 60 seconds, it is a hit."
+                    }
+                },
+                {
+                    "name": "Update Base - Clears the Cache",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"storage_capacity is now 175\", () => pm.expect(pm.response.json().storage_capacity).to.eql(175));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "PUT",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}"
+                            ]
+                        },
+                        "description": "Changes the base, which removes its cached entry.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"storage_capacity\": 175\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Get Base State - Not Stale After the Write",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"storage_capacity is 175, not the cached 150\", () => pm.expect(pm.response.json().storage_capacity).to.eql(175));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}"
+                            ]
+                        },
+                        "description": "Reads the base again: the answer has the new value, not the cached old one."
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Lab 5 - Two-Phase Commit (Reinforce)",
+            "description": "Lab 5: a reinforce changes two databases, Resource's (the player's resources) and Base's (the barricade). Base is the coordinator of a two-phase commit: Resource reserves the resources and Base prepares its own change (`PREPARE TRANSACTION`), then both commit, or both roll back when either says no. This folder shows both outcomes: a reinforce that commits changes both sides, and one that Resource refuses changes neither. Run it after the folders above (the player holds 40 wood and 35 metal at this point).",
+            "item": [
+                {
+                    "name": "Resources Before",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200 OK\", () => pm.response.to.have.status(200));",
+                                    "const held = {};",
+                                    "pm.response.json().resources.forEach(r => held[r.resource_type] = r.quantity);",
+                                    "pm.collectionVariables.set(\"woodBefore\", held.wood);",
+                                    "pm.collectionVariables.set(\"metalBefore\", held.metal);"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/players/{{playerId}}/resources",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "players",
+                                "{{playerId}}",
+                                "resources"
+                            ]
+                        },
+                        "description": "Saves the player's balance before the two reinforces below."
+                    }
+                },
+                {
+                    "name": "Reinforce Room to Level 2 - Committed",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "const body = pm.response.json();",
+                                    "pm.test(\"barricade_level is now 2\", () => pm.expect(body.barricade_level).to.eql(2));",
+                                    "pm.test(\"resources_spent is the cost of level 1 to 2 (30 wood, 15 metal_scraps)\", () => {",
+                                    "    pm.expect(body.resources_spent).to.eql({ wood: 30, metal_scraps: 15 });",
+                                    "});"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}/rooms/{{roomId}}/reinforce",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}",
+                                "rooms",
+                                "{{roomId}}",
+                                "reinforce"
+                            ]
+                        },
+                        "description": "Level 1 to 2 costs 30 wood and 15 metal_scraps, which the player has. Both participants vote yes, so both commit.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"request_id\": \"{{$guid}}\",\n    \"target_barricade_level\": 2\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Resources After the Commit",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200 OK\", () => pm.response.to.have.status(200));",
+                                    "const held = {};",
+                                    "pm.response.json().resources.forEach(r => held[r.resource_type] = r.quantity);",
+                                    "pm.test(\"30 wood and 15 metal were taken\", () => {",
+                                    "    pm.expect(held.wood).to.eql(Number(pm.collectionVariables.get(\"woodBefore\")) - 30);",
+                                    "    pm.expect(held.metal).to.eql(Number(pm.collectionVariables.get(\"metalBefore\")) - 15);",
+                                    "});",
+                                    "pm.collectionVariables.set(\"woodBefore\", held.wood);",
+                                    "pm.collectionVariables.set(\"metalBefore\", held.metal);"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/players/{{playerId}}/resources",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "players",
+                                "{{playerId}}",
+                                "resources"
+                            ]
+                        },
+                        "description": "Resource's side of the commit: the reserved resources were really taken."
+                    }
+                },
+                {
+                    "name": "Reinforce Room to Level 5 - Refused, Rolled Back (409)",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 409 Conflict\", () => pm.response.to.have.status(409));",
+                                    "const body = pm.response.json();",
+                                    "pm.test(\"error is insufficient_resources\", () => pm.expect(body.error).to.eql(\"insufficient_resources\"));",
+                                    "pm.test(\"required lists the cost of level 2 to 5\", () => pm.expect(body.required).to.eql({ wood: 80, metal_scraps: 40 }));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}/rooms/{{roomId}}/reinforce",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}",
+                                "rooms",
+                                "{{roomId}}",
+                                "reinforce"
+                            ]
+                        },
+                        "description": "Level 2 to 5 costs 80 wood and 40 metal_scraps, more than the player holds. Resource votes no in phase 1, so Base rolls back its prepared change and asks Resource to abort.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"request_id\": \"{{$guid}}\",\n    \"target_barricade_level\": 5\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Resources Unchanged After the Rollback",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200 OK\", () => pm.response.to.have.status(200));",
+                                    "const held = {};",
+                                    "pm.response.json().resources.forEach(r => held[r.resource_type] = r.quantity);",
+                                    "pm.test(\"the balance is the same as after the commit\", () => {",
+                                    "    pm.expect(held.wood).to.eql(Number(pm.collectionVariables.get(\"woodBefore\")));",
+                                    "    pm.expect(held.metal).to.eql(Number(pm.collectionVariables.get(\"metalBefore\")));",
+                                    "});"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/players/{{playerId}}/resources",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "players",
+                                "{{playerId}}",
+                                "resources"
+                            ]
+                        },
+                        "description": "Resource's side of the rollback: nothing was taken and nothing stays reserved."
+                    }
+                },
+                {
+                    "name": "Barricade Unchanged After the Rollback",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "const room = pm.response.json().rooms.find(r => r.room_id === pm.collectionVariables.get(\"roomId\"));",
+                                    "pm.test(\"barricade_level is still 2\", () => pm.expect(room.barricade_level).to.eql(2));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}"
+                            ]
+                        },
+                        "description": "Base's side of the rollback: the barricade stays at the level the commit above left it."
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Lab 5 - Saga (Facility Upgrade)",
+            "description": "Lab 5: a facility upgrade is a long-running saga coordinated by the Message Broker. Step 1, Base raises the level (`/internal/facility-upgrades`); step 2, Resource charges the player. When Resource refuses, the compensation lowers the level again. The Gateway sends the same `POST .../upgrade` as before; the Broker runs the saga instead of forwarding it. The sagas are read from the Broker (`brokerUrl` = `http://localhost:8600`, reachable only from this machine). Run it after the folders above: **Facilities** upgraded the station to level 2, and the player now holds too little metal for level 3.\n\nA saga that cannot finish within a few seconds answers `202 Accepted` with a `status_url`. To see it: `docker compose stop resource-api`, send **Upgrade Facility**, then `docker compose start resource-api` and send a `GET` on the `status_url` (through `baseUrl`) until `state` is no longer `running`: `completed`, or `compensated` when the player cannot pay, as after this folder.",
+            "item": [
+                {
+                    "name": "Sagas - The Completed Upgrade",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "const sagas = pm.response.json();",
+                                    "const saga = sagas.find(s => s.type === \"facility-upgrade\" && s.result && s.result.body.facility_id === pm.collectionVariables.get(\"facilityId\"));",
+                                    "pm.test(\"the upgrade ran as a saga that completed both steps\", () => {",
+                                    "    pm.expect(saga, \"saga of this run's upgrade\").to.be.an(\"object\");",
+                                    "    pm.expect(saga.state).to.eql(\"completed\");",
+                                    "    pm.expect(saga.step).to.eql(\"charge\");",
+                                    "});",
+                                    "pm.collectionVariables.set(\"sagaId\", saga.saga_id);"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{brokerUrl}}/sagas",
+                            "host": [
+                                "{{brokerUrl}}"
+                            ],
+                            "path": [
+                                "sagas"
+                            ]
+                        },
+                        "description": "The Broker's recent sagas, newest first. Finds the saga of **Facilities > Upgrade Facility** and saves its id."
+                    }
+                },
+                {
+                    "name": "Upgrade Status Through the Gateway",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "const body = pm.response.json();",
+                                    "pm.test(\"the saga is completed\", () => {",
+                                    "    pm.expect(body.saga_id).to.eql(pm.collectionVariables.get(\"sagaId\"));",
+                                    "    pm.expect(body.state).to.eql(\"completed\");",
+                                    "});",
+                                    "pm.test(\"result is the answer the client got: level 2\", () => {",
+                                    "    pm.expect(body.result.status).to.eql(200);",
+                                    "    pm.expect(body.result.body.level).to.eql(2);",
+                                    "});"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}/facilities/{{facilityId}}/upgrades/{{sagaId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}",
+                                "facilities",
+                                "{{facilityId}}",
+                                "upgrades",
+                                "{{sagaId}}"
+                            ]
+                        },
+                        "description": "The `status_url` a `202 Accepted` points to. It is reachable through the Gateway and answers where the saga is."
+                    }
+                },
+                {
+                    "name": "Upgrade Facility to Level 3 - Compensated (409)",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 409 Conflict\", () => pm.response.to.have.status(409));",
+                                    "const body = pm.response.json();",
+                                    "pm.test(\"error is insufficient_resources\", () => pm.expect(body.error).to.eql(\"insufficient_resources\"));",
+                                    "pm.test(\"required lists the cost of level 2 to 3\", () => pm.expect(body.required).to.eql({ metal_scraps: 30, paper: 10 }));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}/facilities/{{facilityId}}/upgrade",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}",
+                                "facilities",
+                                "{{facilityId}}",
+                                "upgrade"
+                            ]
+                        },
+                        "description": "Level 2 to 3 costs 30 metal_scraps and 10 paper; the player holds less metal. Base raises the level, Resource refuses the charge, and the Broker's compensation lowers the level again."
+                    }
+                },
+                {
+                    "name": "Sagas - The Compensated Upgrade",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "const sagas = pm.response.json();",
+                                    "const saga = sagas.find(s => s.type === \"facility-upgrade\");",
+                                    "pm.test(\"the newest upgrade saga was compensated\", () => {",
+                                    "    pm.expect(saga.state).to.eql(\"compensated\");",
+                                    "    pm.expect(saga.step).to.eql(\"revert\");",
+                                    "    pm.expect(saga.result.body.error).to.eql(\"insufficient_resources\");",
+                                    "});",
+                                    "pm.collectionVariables.set(\"compensatedSagaId\", saga.saga_id);"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{brokerUrl}}/sagas",
+                            "host": [
+                                "{{brokerUrl}}"
+                            ],
+                            "path": [
+                                "sagas"
+                            ]
+                        },
+                        "description": "The newest facility upgrade saga is the refused one: it ran the compensation (`revert`) and ended `compensated`."
+                    }
+                },
+                {
+                    "name": "Compensated Upgrade Status Through the Gateway",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"the saga is compensated\", () => pm.expect(pm.response.json().state).to.eql(\"compensated\"));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}/facilities/{{facilityId}}/upgrades/{{compensatedSagaId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}",
+                                "facilities",
+                                "{{facilityId}}",
+                                "upgrades",
+                                "{{compensatedSagaId}}"
+                            ]
+                        },
+                        "description": "The same saga read through the Gateway."
+                    }
+                },
+                {
+                    "name": "Facility Level Was Reverted",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "const facility = pm.response.json().facilities.find(f => f.facility_id === pm.collectionVariables.get(\"facilityId\"));",
+                                    "pm.test(\"facility is still level 2\", () => pm.expect(facility.level).to.eql(2));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}"
+                            ]
+                        },
+                        "description": "Base's side after the compensation: the facility is back at level 2."
+                    }
+                },
+                {
+                    "name": "Resources Not Charged",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200 OK\", () => pm.response.to.have.status(200));",
+                                    "const held = {};",
+                                    "pm.response.json().resources.forEach(r => held[r.resource_type] = r.quantity);",
+                                    "pm.test(\"metal is the same as after the reinforce commit\", () => {",
+                                    "    pm.expect(held.metal).to.eql(Number(pm.collectionVariables.get(\"metalBefore\")));",
+                                    "});",
+                                    "pm.test(\"paper is still 25\", () => pm.expect(held.paper).to.eql(25));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/players/{{playerId}}/resources",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "players",
+                                "{{playerId}}",
+                                "resources"
+                            ]
+                        },
+                        "description": "Resource's side: the refused charge took nothing."
+                    }
+                },
+                {
+                    "name": "Upgrade Status - Unknown Saga (404)",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 404 Not Found\", () => pm.response.to.have.status(404));",
+                                    "pm.test(\"error is saga_not_found\", () => pm.expect(pm.response.json().error).to.eql(\"saga_not_found\"));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/bases/{{baseId}}/facilities/{{facilityId}}/upgrades/{{$guid}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "bases",
+                                "{{baseId}}",
+                                "facilities",
+                                "{{facilityId}}",
+                                "upgrades",
+                                "{{$guid}}"
+                            ]
+                        },
+                        "description": "A saga id the Broker does not know."
+                    }
+                }
+            ]
+        },
+        {
             "name": "Cleanup",
             "description": "Deletes the base and the resource nodes this run created. Keep this folder last. The player registered in Setup is left behind: Player Service's delete endpoint currently fails.",
             "item": [
@@ -1567,6 +2227,26 @@
         {
             "key": "discoveryUrl",
             "value": "http://localhost:8500"
+        },
+        {
+            "key": "brokerUrl",
+            "value": "http://localhost:8600"
+        },
+        {
+            "key": "woodBefore",
+            "value": ""
+        },
+        {
+            "key": "metalBefore",
+            "value": ""
+        },
+        {
+            "key": "sagaId",
+            "value": ""
+        },
+        {
+            "key": "compensatedSagaId",
+            "value": ""
         }
     ]
 }

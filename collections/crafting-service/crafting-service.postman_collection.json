@@ -2,7 +2,7 @@
     "info": {
         "_postman_id": "9d3b6c1a-4e21-4f0d-9a72-1b6e2f9c8a44",
         "name": "Crafting Service",
-        "description": "Test collection for the Crafting Service (`services/crafting-service`).\n\nCrafting runs as several replicas behind the Gateway. Every request goes to the Gateway (`baseUrl`, `http://localhost:8000`), which forwards to the Broker for load-based instance selection. Crafting calls Resource, Player and Exam through the Broker, so the whole stack has to be running (`docker compose up -d` in the CPR).\n\nRun the folders top to bottom (or use the Collection Runner). **Discovery** checks the Crafting instances are registered; **Setup** registers a player and gives it wood and metal; **Recipes** to **Not Found Cases** cover the recipe CRUD; **Crafting** crafts an item, retries it with the same idempotency key and checks the locked, unaffordable, invalid and unknown cases; **Cleanup** deletes everything the run created.\n\nTo see the balancing, follow `docker logs -f cpr-broker` while sending requests: every line names the instance a request went to.\n\nVariables: `baseUrl` is the Gateway (`http://localhost:8000`); `discoveryUrl` is the Discovery Service (`http://localhost:8500`). Crafting no longer publishes a port of its own.",
+        "description": "Test collection for the Crafting Service (`services/crafting-service`).\n\nCrafting runs as several replicas behind the Gateway. Every request goes to the Gateway (`baseUrl`, `http://localhost:8000`), which forwards to the Broker for load-based instance selection. Crafting calls Resource, Player and Exam through the Broker, so the whole stack has to be running (`docker compose up -d` in the CPR).\n\nRun the folders top to bottom (or use the Collection Runner). **Discovery** checks the Crafting instances are registered; **Setup** registers a player and gives it wood and metal; **Recipes** to **Not Found Cases** cover the recipe CRUD; **Crafting** crafts an item, retries it with the same idempotency key and checks the locked, unaffordable, invalid and unknown cases; the two **Lab 5** folders show the cache and the two-phase commit of a craft; **Cleanup** deletes everything the run created.\n\nTo see the balancing, follow `docker logs -f cpr-broker` while sending requests: every line names the instance a request went to.\n\nVariables: `baseUrl` is the Gateway (`http://localhost:8000`); `discoveryUrl` is the Discovery Service (`http://localhost:8500`). Crafting no longer publishes a port of its own.",
         "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
     },
     "item": [
@@ -1703,6 +1703,477 @@
             ]
         },
         {
+            "name": "Lab 5 - Cache",
+            "description": "Lab 5: `GET /api/recipes` and `GET /api/recipes/{recipe_id}` are answered from the Redis cache (three nodes, keys spread by consistent hashing). A write clears the entries it changes, so a read after it never returns the old recipe, whichever replica answers. To see the hits and misses, follow `docker compose logs -f crafting-api` while sending these: every line names the key and the cache node that holds it.",
+            "item": [
+                {
+                    "name": "Get Recipe Detail - Fills the Cache",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"returns the recipe under its current name\", () => pm.expect(pm.response.json().name).to.eql(pm.collectionVariables.get(\"recipeName\")));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/recipes/{{recipeId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "recipes",
+                                "{{recipeId}}"
+                            ]
+                        },
+                        "description": "The first read after a write is a cache miss: Crafting reads its database and stores the recipe on the node the key hashes to. Sent again within 60 seconds, it is a hit."
+                    }
+                },
+                {
+                    "name": "List Recipes - Fills the Cache",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"the catalogue lists the recipe\", () => pm.expect(pm.response.json().recipes.map(r => r.recipe_id)).to.include(pm.collectionVariables.get(\"recipeId\")));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/recipes",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "recipes"
+                            ]
+                        },
+                        "description": "The catalogue is cached as one entry."
+                    }
+                },
+                {
+                    "name": "Update Recipe - Clears the Cache",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"the recipe is renamed\", () => pm.expect(pm.response.json().name).to.eql(pm.collectionVariables.get(\"recipeName\") + \"_renamed\"));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "PUT",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/recipes/{{recipeId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "recipes",
+                                "{{recipeId}}"
+                            ]
+                        },
+                        "description": "Renames the recipe, which removes its cached entry and the cached catalogue.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"name\": \"{{recipeName}}_renamed\"\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Get Recipe Detail - Not Stale After the Write",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"returns the new name\", () => pm.expect(pm.response.json().name).to.eql(pm.collectionVariables.get(\"recipeName\") + \"_renamed\"));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/recipes/{{recipeId}}",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "recipes",
+                                "{{recipeId}}"
+                            ]
+                        },
+                        "description": "Reads the recipe again: the answer has the new name, not the cached old one."
+                    }
+                },
+                {
+                    "name": "List Recipes - Not Stale After the Write",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200\", () => pm.response.to.have.status(200));",
+                                    "const recipe = pm.response.json().recipes.find(r => r.recipe_id === pm.collectionVariables.get(\"recipeId\"));",
+                                    "pm.test(\"the catalogue has the new name\", () => pm.expect(recipe.name).to.eql(pm.collectionVariables.get(\"recipeName\") + \"_renamed\"));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/recipes",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "recipes"
+                            ]
+                        },
+                        "description": "The catalogue was cleared too, so it lists the new name."
+                    }
+                }
+            ]
+        },
+        {
+            "name": "Lab 5 - Two-Phase Commit (Craft)",
+            "description": "Lab 5: a craft changes two databases, Resource's (the materials) and Crafting's (the craft record). Crafting is the coordinator of a two-phase commit: Resource reserves the materials and Crafting prepares its record (`PREPARE TRANSACTION`), then both commit, or both roll back when either says no. This folder shows both outcomes: a refused craft changes neither side (the same key can even be sent again, because no record was kept), and a committed craft changes both. Run it after the folders above (the player holds 20 wood and 25 metal at this point).",
+            "item": [
+                {
+                    "name": "Resources Before",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200 OK\", () => pm.response.to.have.status(200));",
+                                    "const held = {};",
+                                    "pm.response.json().resources.forEach(r => held[r.resource_type] = r.quantity);",
+                                    "pm.collectionVariables.set(\"woodBefore\", held.wood);",
+                                    "pm.collectionVariables.set(\"metalBefore\", held.metal);"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/players/{{playerId}}/resources",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "players",
+                                "{{playerId}}",
+                                "resources"
+                            ]
+                        },
+                        "description": "Saves the player's balance before the crafts below."
+                    }
+                },
+                {
+                    "name": "Craft Item - Refused, Rolled Back (409)",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 409 Conflict\", () => pm.response.to.have.status(409));",
+                                    "pm.test(\"error is insufficient_resources\", () => pm.expect(pm.response.json().error).to.eql(\"insufficient_resources\"));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/crafting/craft",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "crafting",
+                                "craft"
+                            ]
+                        },
+                        "description": "The expensive recipe (1000 wood). Resource votes no in phase 1, so Crafting rolls back its prepared record and asks Resource to abort.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"player_id\": \"{{playerId}}\",\n    \"recipe_id\": \"{{expensiveRecipeId}}\",\n    \"idempotency_key\": \"crafting-test-2pc-refused-{{runId}}\"\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Resources Unchanged After the Rollback",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200 OK\", () => pm.response.to.have.status(200));",
+                                    "const held = {};",
+                                    "pm.response.json().resources.forEach(r => held[r.resource_type] = r.quantity);",
+                                    "pm.test(\"the balance is the same as before\", () => {",
+                                    "    pm.expect(held.wood).to.eql(Number(pm.collectionVariables.get(\"woodBefore\")));",
+                                    "    pm.expect(held.metal).to.eql(Number(pm.collectionVariables.get(\"metalBefore\")));",
+                                    "});"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/players/{{playerId}}/resources",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "players",
+                                "{{playerId}}",
+                                "resources"
+                            ]
+                        },
+                        "description": "Resource's side of the rollback: nothing was taken and nothing stays reserved."
+                    }
+                },
+                {
+                    "name": "Craft Item - Same Key After the Rollback (409)",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 409 Conflict, not 200 already_processed\", () => pm.response.to.have.status(409));",
+                                    "pm.test(\"error is insufficient_resources\", () => pm.expect(pm.response.json().error).to.eql(\"insufficient_resources\"));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/crafting/craft",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "crafting",
+                                "craft"
+                            ]
+                        },
+                        "description": "Crafting's side of the rollback: the same key again is refused again instead of answering `already_processed`, because no craft record was committed.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"player_id\": \"{{playerId}}\",\n    \"recipe_id\": \"{{expensiveRecipeId}}\",\n    \"idempotency_key\": \"crafting-test-2pc-refused-{{runId}}\"\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Craft Item - Committed (201)",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 201 Created\", () => pm.response.to.have.status(201));",
+                                    "pm.test(\"the recipe's inputs are spent\", () => pm.expect(pm.response.json().resources_spent).to.eql({ wood: 10, metal_scraps: 5 }));"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/crafting/craft",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "crafting",
+                                "craft"
+                            ]
+                        },
+                        "description": "The craftable recipe (10 wood, 5 metal_scraps), with a new key. Both participants vote yes, so both commit.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"player_id\": \"{{playerId}}\",\n    \"recipe_id\": \"{{craftRecipeId}}\",\n    \"idempotency_key\": \"crafting-test-2pc-committed-{{runId}}\"\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Resources After the Commit",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200 OK\", () => pm.response.to.have.status(200));",
+                                    "const held = {};",
+                                    "pm.response.json().resources.forEach(r => held[r.resource_type] = r.quantity);",
+                                    "pm.test(\"10 wood and 5 metal were taken\", () => {",
+                                    "    pm.expect(held.wood).to.eql(Number(pm.collectionVariables.get(\"woodBefore\")) - 10);",
+                                    "    pm.expect(held.metal).to.eql(Number(pm.collectionVariables.get(\"metalBefore\")) - 5);",
+                                    "});"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/players/{{playerId}}/resources",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "players",
+                                "{{playerId}}",
+                                "resources"
+                            ]
+                        },
+                        "description": "Resource's side of the commit: the reserved materials were really taken."
+                    }
+                },
+                {
+                    "name": "Craft Item - Same Key After the Commit (200)",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "pm.test(\"status is 200 OK\", () => pm.response.to.have.status(200));",
+                                    "pm.test(\"the craft is reported as already processed\", () => {",
+                                    "    pm.expect(pm.response.json()).to.eql({ craft_id: \"crafting-test-2pc-committed-\" + pm.collectionVariables.get(\"runId\"), status: \"already_processed\" });",
+                                    "});"
+                                ]
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/api/crafting/craft",
+                            "host": [
+                                "{{baseUrl}}"
+                            ],
+                            "path": [
+                                "api",
+                                "crafting",
+                                "craft"
+                            ]
+                        },
+                        "description": "Crafting's side of the commit: the craft record exists, so the same key answers `already_processed`.",
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"player_id\": \"{{playerId}}\",\n    \"recipe_id\": \"{{craftRecipeId}}\",\n    \"idempotency_key\": \"crafting-test-2pc-committed-{{runId}}\"\n}",
+                            "options": {
+                                "raw": {
+                                    "language": "json"
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        {
             "name": "Cleanup",
             "description": "Deletes the recipes and resource nodes created by this run. Keep this folder last.",
             "item": [
@@ -2004,6 +2475,14 @@
         },
         {
             "key": "craftKey",
+            "value": ""
+        },
+        {
+            "key": "woodBefore",
+            "value": ""
+        },
+        {
+            "key": "metalBefore",
             "value": ""
         }
     ]

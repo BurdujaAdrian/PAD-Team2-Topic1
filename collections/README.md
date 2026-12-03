@@ -31,6 +31,8 @@ npx newman run collections/base-service/base-service.postman_collection.json -e 
 
 Base and Crafting run as several replicas without a port of their own, so their collections send every request to the Gateway (`baseUrl` = `http://localhost:8000`), which forwards to the Broker for instance selection. The whole stack has to be running (`docker compose up -d` in the CPR). Each collection starts with a **Discovery** folder that checks the instances are registered (`discoveryUrl` = `http://localhost:8500`).
 
+Both end with **Lab 5** folders, before **Cleanup**. **Lab 5 - Cache** writes between two reads and checks the second read is not stale. **Lab 5 - Two-Phase Commit** (Base: reinforce, Crafting: craft) checks that a committed action changes both Resource and the service, and a refused one changes neither. Base's **Lab 5 - Saga (Facility Upgrade)** checks a completed and a compensated upgrade; it reads the sagas from the Broker (`brokerUrl` = `http://localhost:8600`), the only requests in these collections that do not go to the Gateway.
+
 The Discovery collection checks the registry itself and walks a made-up instance through register, refresh, conflict and deregister. Its **Failures** folder reports that instance the way the Broker does when its circuit breaker removes one (`POST /api/registry/instances/{id}/failures`) and checks that Discovery takes it out of rotation but keeps it registered; with Telegram configured, each run sends one alert about `postman-test`. To see which instance answered each request, follow `docker logs -f cpr-broker`.
 
 ## Exam and World
